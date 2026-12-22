@@ -1321,6 +1321,7 @@ def _make_client_class():
             cwd = acp_cwd or _workspace_dir()
             _write_deny_permissions(Path(cwd))
             self._native = threading.local()
+            self._cancelled = threading.Event()
             super().__init__(
                 acp_command=_resolve_cursor_command(command),
                 acp_args=list((args if args is not None else
@@ -1351,6 +1352,10 @@ def _make_client_class():
             blocked request fail at once (retryable) instead of leaking until the next retry.
             """
             with self._active_process_lock:
+                # Wake existing requests even when their worker has not registered a child yet.
+                # A later call on this client gets a fresh event.
+                self._cancelled.set()
+                self._cancelled = threading.Event()
                 procs = tuple(self._active_processes)
             for proc in procs:
                 self._terminate_process(proc)
@@ -1393,6 +1398,7 @@ def _make_client_class():
             from agent.copilot_acp_client import _effective_timeout
 
             msgs = messages or []
+            cancelled = self._cancelled
             names = [s["name"] for s in tool_specs_from_openai_tools(tools)]
             effort = normalize_effort(reasoning_effort, extra_body)
             timeout_seconds = _effective_timeout(timeout)
@@ -1408,6 +1414,7 @@ def _make_client_class():
                         prompt_text, timeout_seconds=timeout_seconds, model=model, tool_names=names,
                         effort=effort, messages=msgs, tools_signature=tools_sig, on_chunk=on_chunk,
                         prompt_images=_extract_images_from_messages(msgs),
+                        cancelled=cancelled,
                     )
 
                 return _CursorACPStream(client=self, model=model or "cursor-acp", tool_names=names, run_fn=_run_for_stream)
@@ -1417,6 +1424,7 @@ def _make_client_class():
                 prompt_text, timeout_seconds=timeout_seconds, model=model, tool_names=names,
                 effort=effort, messages=msgs, tools_signature=tools_sig,
                 prompt_images=_extract_images_from_messages(msgs),
+                cancelled=cancelled,
             )
             tool_calls, cleaned = extract_tool_calls(response_text, names)
             if tool_calls and cleaned:
@@ -1498,10 +1506,14 @@ def _make_client_class():
             raise TimeoutError(f"Timed out waiting for {self.label} response to {method}.")
 
         def _open_warm_session(self, *, timeout_seconds: float, model: str | None,
-                               effort: str | None, mode: str, config_key: tuple[Any, ...]) -> _WarmACPSession:
+                               effort: str | None, mode: str, config_key: tuple[Any, ...],
+                               cancelled: threading.Event) -> _WarmACPSession:
             from agent.acp_client import _INITIALIZE_PARAMS
 
             proc = self._spawn()
+            if cancelled.is_set():
+                self._release_process(proc)
+                raise ConnectionError("Cursor ACP request cancelled.")
             inbox: queue.Queue[dict[str, Any]] = queue.Queue()
             stderr_tail: deque[str] = deque(maxlen=40)
 
@@ -1557,7 +1569,8 @@ def _make_client_class():
                 raise
 
         def _run_prompt_turn(self, *, ask: Any, model: str | None, tool_names: list[str] | None,
-                             effective_prompt: str, effective_images: list[dict[str, str]] | None = None,
+                             effective_prompt: str, cancelled: threading.Event,
+                             effective_images: list[dict[str, str]] | None = None,
                              messages: list[dict[str, Any]] | None = None,
                              on_reusable: Any = None) -> tuple[str, str]:
             native = self._native_attempts()
@@ -1569,6 +1582,8 @@ def _make_client_class():
                 prompt, prompt_images = text, images
                 attempt = 0
                 while True:
+                    if cancelled.is_set():
+                        raise ConnectionError("Cursor ACP request cancelled.")
                     out_text, out_reasoning = raw_ask(prompt, images=prompt_images)
                     err = _detect_acp_error(out_text)
                     if (err is None or attempt >= _transient_retries() or not UpstreamTurnError(err).session_intact
@@ -1581,7 +1596,8 @@ def _make_client_class():
                                    model, err, wait, attempt, _transient_retries())
                     deadline_at = time.monotonic() + wait
                     while time.monotonic() < deadline_at and not getattr(self, "is_closed", False):
-                        time.sleep(min(0.1, max(0.0, deadline_at - time.monotonic())))
+                        if cancelled.wait(min(0.1, max(0.0, deadline_at - time.monotonic()))):
+                            raise ConnectionError("Cursor ACP request cancelled.")
                     if native:
                         # Cursor tried a native tool in the failed attempt (refused, so nothing ran): continue, don't repeat.
                         prompt, prompt_images = _CONTINUE_NUDGE, None
@@ -1646,7 +1662,12 @@ def _make_client_class():
         def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None,
                         tool_names: list[str] | None = None, effort: str | None = None,
                         messages: list[dict[str, Any]] | None = None, tools_signature: str | None = None,
-                        on_chunk: Any = None, prompt_images: list[dict[str, str]] | None = None) -> tuple[str, str]:
+                        on_chunk: Any = None, prompt_images: list[dict[str, str]] | None = None,
+                        cancelled: threading.Event | None = None) -> tuple[str, str]:
+            if cancelled is None:
+                cancelled = self._cancelled
+            if cancelled.is_set():
+                raise ConnectionError("Cursor ACP request cancelled.")
             mode = os.environ.get("HERMES_CURSOR_ACP_MODE", _DEFAULT_MODE).strip()
             if "_session" in self.__dict__:
                 self._native.on_chunk = on_chunk
@@ -1683,6 +1704,7 @@ def _make_client_class():
 
                         return self._run_prompt_turn(
                             ask=ask, model=model, tool_names=tool_names,
+                            cancelled=cancelled,
                             effective_prompt=prompt_text, effective_images=list(prompt_images or ()),
                             messages=messages,
                         )
@@ -1706,6 +1728,7 @@ def _make_client_class():
             else:
                 sess = self._open_warm_session(
                     timeout_seconds=timeout_seconds, model=model, effort=effort, mode=mode, config_key=config_key,
+                    cancelled=cancelled,
                 )
                 effective_prompt = prompt_text
                 effective_images = list(prompt_images or ())
@@ -1734,6 +1757,7 @@ def _make_client_class():
 
                 return self._run_prompt_turn(
                     ask=ask, model=model, tool_names=tool_names,
+                    cancelled=cancelled,
                     effective_prompt=effective_prompt, effective_images=effective_images,
                     messages=msgs,
                     on_reusable=_mark_reusable,
@@ -1752,16 +1776,15 @@ def _make_client_class():
                 raise
             finally:
                 self._native.on_chunk = None
-                if reusable:
-                    with self._active_process_lock:
+                with self._active_process_lock:
+                    keep_session = (reusable or survives_failure) and not cancelled.is_set()
+                    if keep_session:
                         self._active_processes.discard(sess.proc)
-                    sess.sent_rendered = rendered
-                    sess.failed_turns = 0
+                if keep_session:
+                    if reusable:
+                        sess.sent_rendered = rendered
+                        sess.failed_turns = 0
                     _ACP_POOL.checkin(sess)
-                elif survives_failure:
-                    with self._active_process_lock:
-                        self._active_processes.discard(sess.proc)
-                    _ACP_POOL.checkin(sess)  # sent_rendered is unchanged: the retry sends the same new messages
                 else:
                     self._release_process(sess.proc)
 
